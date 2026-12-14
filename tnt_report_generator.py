@@ -845,7 +845,12 @@ def coalesce_questions(record, ids, provider):
 
 def canonical_fixture(value: str) -> str:
     value = unicodedata.normalize("NFKC", clean(value)).replace("\u200b", "")
-    value = re.sub(r"\[[^\]]*\]", " ", value).replace("*", "")
+    # Bracketed venue notes, including one left unclosed at the end of the text.
+    value = re.sub(r"\[[^\]]*(?:\]|$)", " ", value).replace("*", "")
+    # Scheduling notes after the fixture ("- re-visit data", "- additional audit
+    # on the 8th"). Team names never contain a dash with spaces round it.
+    value = re.split(r"\s[-\u2013\u2014]\s|\s[-\u2013\u2014]$", value, maxsplit=1)[0]
+    value = re.split(r"\b(?:re-?\s?visit|additional\s+audit|can\s+be\s+visited)\b", value, maxsplit=1, flags=re.I)[0]
     # These are venue-status notes, not part of either team's name. Include
     # the abbreviated/misspelled forms found in exports, with or without a dash.
     value = re.split(r"(?:\s+[-–—:]?\s*|[-–—:]\s*)(?:(?:possible|possibly)\s+)?(?:positive|positve|postive|pos)\b", value, maxsplit=1, flags=re.I)[0]
@@ -876,19 +881,84 @@ class Game:
         return f"{parse_date(self.date):%d/%m/%Y} {self.kickoff or 'time not specified'} — {fixture_display(self.fixture)}"
 
 
-def game_from_visit_info(value: str) -> Game | None:
-    match = re.match(r"^\s*(\d{1,2}/\d{1,2}/\d{4})\s+(?:(\d{1,2}:\d{2})\s+)?(.+)", value)
+MONTHS = {name: number for number in range(1, 13) for name in (
+    dt.date(2000, number, 1).strftime("%B").casefold(), dt.date(2000, number, 1).strftime("%b").casefold())}
+MONTHS["sept"] = 9
+WEEKDAY = r"(?:mon|tues?|wed(?:nes)?|thu(?:rs?)?|fri|sat(?:ur)?|sun)(?:day)?\.?,?\s+"
+NUMERIC_DATE = r"(\d{1,2})/(\d{1,2})(?:/(\d{2}|\d{4}))?"
+WORD_DATE = r"(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\.?(?:\s+(\d{4}))?"
+VISIT_GAME = re.compile(rf"^(?:{WEEKDAY})?(?:{NUMERIC_DATE}|{WORD_DATE})\b\s*(?:\(?(\d{{1,2}}[:.]\d{{2}})\)?\s+)?(.*)$", re.I | re.S)
+# A further date in the same Visit Info ("08/12 A or 09/12 B").
+ANOTHER_DATE = re.compile(rf"(?:\s+(?:or|and)\s+|\s*,\s*)(?=(?:{WEEKDAY})?(?:\d{{1,2}}/\d{{1,2}}|\d{{1,2}}(?:st|nd|rd|th)?\s+[A-Za-z]{{3,9}}\b))", re.I)
+
+
+def schedule_date(day: int, month: int, year: int | None, visit_date: str | None) -> dt.date | None:
+    """Build a Visit Info date; a missing year is the one nearest the visit."""
+    if year is not None:
+        year += 2000 if year < 100 else 0
+        candidates = [year]
+    elif visit_date:
+        base = parse_date(visit_date).year
+        candidates = [base - 1, base, base + 1]
+    else:
+        return None
+    dates = []
+    for option in candidates:
+        try:
+            dates.append(dt.date(option, month, day))
+        except ValueError:
+            pass
+    if not dates:
+        return None
+    if visit_date and year is None:
+        visit = parse_date(visit_date)
+        return min(dates, key=lambda date: abs((date - visit).days))
+    return dates[0]
+
+
+def parse_visit_segment(text: str, visit_date: str | None) -> Game | None:
+    match = VISIT_GAME.match(text.strip())
     if not match:
         return None
-    fixture = canonical_fixture(match[3])
-    if not re.search(r"\S\s+v\s+\S", fixture):
+    if match[1]:
+        day, month, year = int(match[1]), int(match[2]), int(match[3]) if match[3] else None
+    else:
+        month = MONTHS.get(match[5].casefold())
+        if month is None:
+            return None
+        day, year = int(match[4]), int(match[6]) if match[6] else None
+    if not 1 <= month <= 12:
         return None
-    if not match[2]:
-        return Game(parse_date(match[1]).isoformat(), "", fixture)
-    hour, minute = map(int, match[2].split(":"))
+    date = schedule_date(day, month, year, visit_date)
+    fixture = canonical_fixture(match[8])
+    if date is None or not re.search(r"\S\s+v\s+\S", fixture):
+        return None
+    if not match[7]:
+        return Game(date.isoformat(), "", fixture)
+    hour, minute = map(int, re.split(r"[:.]", match[7]))
     if hour > 23 or minute > 59:
-        raise ReportError(f"Invalid kick-off time in Visit Info: {match[2]}")
-    return Game(parse_date(match[1]).isoformat(), f"{hour:02}:{minute:02}", fixture)
+        raise ReportError(f"Invalid kick-off time in Visit Info: {match[7]}")
+    return Game(date.isoformat(), f"{hour:02}:{minute:02}", fixture)
+
+
+def game_from_visit_info(value: str, visit_date: str | None = None) -> Game | None:
+    """Read the scheduled game from Visit Info.
+
+    Accepts '08/12/2026 20:00 A V B', '08/12 A V B' (year taken from the visit),
+    'Tuesday 8th December<tab>20:00<tab>A v B' and 'Can be visited on ...'.
+    When several dated games are offered, the one on the visit date is used.
+    """
+    text = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", clean(value))).strip()
+    text = re.sub(r"^(?:can\s+be\s+)?visited?\s+on:?\s*", "", text, flags=re.I)
+    options = [game for segment in ANOTHER_DATE.split(text) if (game := parse_visit_segment(segment, visit_date))]
+    if len(options) <= 1:
+        return options[0] if options else None
+    on_visit = [game for game in options if visit_date and game.date == parse_date(visit_date).isoformat()]
+    return on_visit[0] if len(on_visit) == 1 else None
+
+
+def record_game(record: dict) -> Game | None:
+    return game_from_visit_info(record.get("visit_info", ""), record.get("_visit_date"))
 
 
 @dataclass
@@ -904,26 +974,52 @@ class Plan:
     earliest_visit: str
 
 
+# Short names used in exports for the same club. Keys and values are compared
+# after accents, punctuation and club prefixes/suffixes (FC, AFC, RB...) are removed.
+TEAM_ALIASES = {
+    "manutd": "manchesterunited", "manunited": "manchesterunited", "manu": "manchesterunited",
+    "manchesterutd": "manchesterunited", "mancity": "manchestercity",
+    "spurs": "tottenhamhotspur", "tottenham": "tottenhamhotspur",
+    "wolves": "wolverhamptonwanderers", "wolverhampton": "wolverhamptonwanderers",
+    "brighton": "brightonhovealbion", "brightonandhovealbion": "brightonhovealbion",
+    "westham": "westhamunited", "newcastle": "newcastleunited", "leeds": "leedsunited",
+    "nottmforest": "nottinghamforest", "forest": "nottinghamforest",
+    "psg": "parissaintgermain", "parissg": "parissaintgermain",
+    "inter": "intermilan", "internazionale": "intermilan", "milan": "acmilan",
+    "atletico": "atleticomadrid", "bayern": "bayernmunich", "bayernmunchen": "bayernmunich",
+    "dortmund": "borussiadortmund", "bvb": "borussiadortmund",
+}
+CLUB_AFFIXES = {"fc", "afc", "cf", "sc", "fk", "rb", "sk", "bk", "cd", "sv", "ssc", "as"}
+
+
+def team_key(name: str) -> str:
+    name = "".join(c for c in unicodedata.normalize("NFKD", name.replace("ł", "l").replace("Ł", "L")) if not unicodedata.combining(c))
+    words = [w for w in re.findall(r"[a-z0-9]+", name.casefold().replace("&", " and "))]
+    stripped = [w for w in words if w not in CLUB_AFFIXES] or words
+    key = "".join(stripped)
+    return TEAM_ALIASES.get(key, key)
+
+
+def fixture_teams(value: str) -> tuple[str, ...]:
+    return tuple(team_key(part) for part in canonical_fixture(value).split(" v "))
+
+
 def fixture_matches(left: str, right: str, *, allow_reverse: bool = False) -> bool:
     """Compare teams conservatively; never use similarity of the whole fixture.
 
     A small spelling variation is accepted only when the other team matches
     exactly. Candidate resolution below still requires a single matching game.
     """
-    def teams(value):
-        parts = canonical_fixture(value).split(" v ")
-        return tuple(re.sub(r"[^a-z0-9]", "", "".join(
-            c for c in unicodedata.normalize("NFKD", part)
-            if not unicodedata.combining(c))) for part in parts)
-    a, b = teams(left), teams(right)
+    a, b = fixture_teams(left), fixture_teams(right)
     if len(a) != 2 or len(b) != 2 or not all(a + b):
         return False
+    def same_team(x, y):
+        return x == y or (min(len(x), len(y)) >= 6 and SequenceMatcher(None, x, y).ratio() >= 0.88)
     def same_pair(x, y):
         if x == y:
             return True
         for fixed, other in ((0, 1), (1, 0)):
-            if (x[fixed] == y[fixed] and min(len(x[other]), len(y[other])) >= 6
-                    and SequenceMatcher(None, x[other], y[other]).ratio() >= 0.88):
+            if x[fixed] == y[fixed] and same_team(x[other], y[other]):
                 return True
         return False
     return same_pair(a, b) or (allow_reverse and same_pair(a, b[::-1]))
@@ -944,7 +1040,7 @@ def collect_games(records: list[dict]) -> dict[str, Game]:
     # The common scheduled spelling is the representative. Process explicit
     # kick-offs first so missing times attach only to an unambiguous fixture.
     scheduled = collections.Counter(game for record in records
-                                    if (game := game_from_visit_info(record.get("visit_info", ""))))
+                                    if (game := record_game(record)))
     games = {}
     for game in sorted(scheduled, key=lambda game: (not bool(game.kickoff), -scheduled[game], game.date, game.kickoff, game.fixture)):
         candidates = matching_game_ids(game, games)
@@ -954,7 +1050,7 @@ def collect_games(records: list[dict]) -> dict[str, Game]:
     # not create another competition row if the schedule already covers them.
     fallback = collections.Counter()
     for record in records:
-        if game_from_visit_info(record.get("visit_info", "")):
+        if record_game(record):
             continue
         fixture = canonical_fixture(question(record, 1410))
         if re.search(r"\S\s+v\s+\S", fixture):
@@ -968,7 +1064,7 @@ def collect_games(records: list[dict]) -> dict[str, Game]:
 def assign_games(records: list[dict], games: dict[str, Game]) -> dict[str, str | None]:
     assignments = {}
     for record in records:
-        parsed = game_from_visit_info(record.get("visit_info", ""))
+        parsed = record_game(record)
         if parsed and parsed.id in games:
             assignments[record["internal_id"]] = parsed.id
             continue
@@ -1541,7 +1637,7 @@ def main():
     try:
         with st.spinner("Reading the uploaded files…"):
             # Version the cached plan when import or fixture grouping rules change.
-            plan = cached_plan(audit_bytes, previous_bytes, 3)
+            plan = cached_plan(audit_bytes, previous_bytes, 4)
     except (ReportError, ValueError, ET.ParseError, KeyError, zipfile.BadZipFile) as error:
         st.error(str(error)); return
     a, b, c = st.columns(3)
